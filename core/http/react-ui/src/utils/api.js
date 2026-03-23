@@ -423,6 +423,15 @@ export const quantizationApi = {
   downloadUrl: (id) => apiUrl(`/api/quantization/jobs/${enc(id)}/download`),
 }
 
+// Nodes API (distributed)
+export const nodesApi = {
+  list: () => fetchJSON(API_CONFIG.endpoints.nodes),
+  get: (id) => fetchJSON(API_CONFIG.endpoints.node(id)),
+  delete: (id) => fetchJSON(API_CONFIG.endpoints.node(id), { method: 'DELETE' }),
+  drain: (id) => postJSON(API_CONFIG.endpoints.nodeDrain(id), {}),
+  getModels: (id) => fetchJSON(API_CONFIG.endpoints.nodeModels(id)),
+}
+
 // File to base64 helper
 export function fileToBase64(file) {
   return new Promise((resolve, reject) => {

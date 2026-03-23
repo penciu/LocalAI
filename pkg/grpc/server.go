@@ -47,6 +47,7 @@ func (s *server) LoadModel(ctx context.Context, in *pb.ModelOptions) (*pb.Result
 		s.llm.Lock()
 		defer s.llm.Unlock()
 	}
+
 	err := s.llm.Load(in)
 	if err != nil {
 		return &pb.Result{Message: fmt.Sprintf("Error loading model: %s", err.Error()), Success: false}, err
@@ -432,6 +433,11 @@ func (s *server) ModelMetadata(ctx context.Context, in *pb.ModelOptions) (*pb.Mo
 		return nil, err
 	}
 	return res, nil
+}
+
+// NewBackendServer creates a pb.BackendServer.
+func NewBackendServer(model AIModel) pb.BackendServer {
+	return &server{llm: model}
 }
 
 func StartServer(address string, model AIModel) error {

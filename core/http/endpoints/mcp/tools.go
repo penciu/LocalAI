@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mudler/LocalAI/core/config"
+	"github.com/mudler/LocalAI/core/services/distributed"
 	"github.com/mudler/LocalAI/pkg/functions"
 	"github.com/mudler/LocalAI/pkg/signals"
 
@@ -87,7 +88,17 @@ var (
 	}
 
 	client = mcp.NewClient(&mcp.Implementation{Name: "LocalAI", Version: "v1.0.0"}, nil)
+
+	// Distributed mode: MCP session store for cross-instance session tracking
+	mcpDistStore  *distributed.MCPSessionStore
+	mcpInstanceID string
 )
+
+// SetMCPSessionStore sets the distributed MCP session store for cross-instance session tracking.
+func SetMCPSessionStore(store *distributed.MCPSessionStore, instanceID string) {
+	mcpDistStore = store
+	mcpInstanceID = instanceID
+}
 
 // MCPServersFromMetadata extracts the MCP server list from the metadata map
 // and returns the list. The "mcp_servers" key is consumed (deleted from the map)
@@ -162,6 +173,16 @@ func SessionsFromMCPConfig(
 
 	cache.cancels[name] = cancel
 
+	// Register sessions in distributed store for cross-instance tracking
+	if mcpDistStore != nil && len(allSessions) > 0 {
+		mcpDistStore.Register(&distributed.MCPSessionRecord{
+			ModelName:       name,
+			ServerName:      "aggregate",
+			ServerType:      "mixed",
+			OwnerFrontendID: mcpInstanceID,
+		})
+	}
+
 	return allSessions, nil
 }
 
@@ -224,6 +245,18 @@ func NamedSessionsFromMCPConfig(
 
 		namedCache.cache[name] = allSessions
 		namedCache.cancels[name] = cancel
+
+		// Register sessions in distributed store for cross-instance tracking
+		if mcpDistStore != nil {
+			for _, ns := range allSessions {
+				mcpDistStore.Register(&distributed.MCPSessionRecord{
+					ModelName:       name,
+					ServerName:      ns.Name,
+					ServerType:      ns.Type,
+					OwnerFrontendID: mcpInstanceID,
+				})
+			}
+		}
 	}
 
 	if len(enabledServers) == 0 {
@@ -573,6 +606,11 @@ func CloseMCPSessions(modelName string) {
 		delete(namedCache.cancels, modelName)
 	}
 	namedCache.mu.Unlock()
+
+	// Deregister from distributed store
+	if mcpDistStore != nil {
+		mcpDistStore.Deregister(modelName, mcpInstanceID)
+	}
 
 	xlog.Debug("Closed MCP sessions for model", "model", modelName)
 }

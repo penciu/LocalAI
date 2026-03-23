@@ -94,5 +94,12 @@ export const API_CONFIG = {
     version: '/version',
     system: '/system',
     corsProxy: '/api/cors-proxy',
+
+    // Nodes (distributed)
+    nodes: '/api/nodes',
+    node: (id) => `/api/nodes/${id}`,
+    nodeModels: (id) => `/api/nodes/${id}/models`,
+    nodeDrain: (id) => `/api/nodes/${id}/drain`,
+    nodeHeartbeat: (id) => `/api/nodes/${id}/heartbeat`,
   },
 }

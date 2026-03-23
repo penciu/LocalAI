@@ -7,9 +7,15 @@ import (
 
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/gallery"
+	"github.com/mudler/LocalAI/core/services/distributed"
 	"github.com/mudler/LocalAI/pkg/model"
 	"github.com/mudler/LocalAI/pkg/system"
 )
+
+// GalleryNATSClient is the interface for NATS pub/sub used by GalleryService in distributed mode.
+type GalleryNATSClient interface {
+	Publish(subject string, data any) error
+}
 
 type GalleryService struct {
 	appConfig *config.ApplicationConfig
@@ -20,6 +26,10 @@ type GalleryService struct {
 	modelLoader   *model.ModelLoader
 	statuses      map[string]*GalleryOpStatus
 	cancellations map[string]context.CancelFunc
+
+	// Distributed mode (nil when not in distributed mode)
+	natsClient   GalleryNATSClient
+	galleryStore *distributed.GalleryStore
 }
 
 func NewGalleryService(appConfig *config.ApplicationConfig, ml *model.ModelLoader) *GalleryService {
@@ -33,10 +43,46 @@ func NewGalleryService(appConfig *config.ApplicationConfig, ml *model.ModelLoade
 	}
 }
 
+// SetNATSClient sets the NATS client for distributed progress publishing.
+func (g *GalleryService) SetNATSClient(nc GalleryNATSClient) {
+	g.Lock()
+	defer g.Unlock()
+	g.natsClient = nc
+}
+
+// SetGalleryStore sets the PostgreSQL gallery store for distributed persistence.
+func (g *GalleryService) SetGalleryStore(s *distributed.GalleryStore) {
+	g.Lock()
+	defer g.Unlock()
+	g.galleryStore = s
+}
+
 func (g *GalleryService) UpdateStatus(s string, op *GalleryOpStatus) {
 	g.Lock()
 	defer g.Unlock()
 	g.statuses[s] = op
+
+	// Persist to PostgreSQL in distributed mode
+	if g.galleryStore != nil {
+		if op.Processed {
+			status, errMsg := "completed", ""
+			if op.Error != nil {
+				status = "failed"
+				errMsg = op.Error.Error()
+			}
+			if op.Cancelled {
+				status = "cancelled"
+			}
+			g.galleryStore.UpdateStatus(s, status, errMsg)
+		} else {
+			g.galleryStore.UpdateProgress(s, op.Progress, op.Message, op.DownloadedFileSize)
+		}
+	}
+
+	// Publish progress to NATS in distributed mode
+	if g.natsClient != nil {
+		g.natsClient.Publish("gallery."+s+".progress", op)
+	}
 }
 
 func (g *GalleryService) GetStatus(s string) *GalleryOpStatus {
@@ -70,6 +116,11 @@ func (g *GalleryService) CancelOperation(id string) error {
 
 	// Cancel the operation
 	cancelFunc()
+
+	// Publish cancellation to NATS in distributed mode
+	if g.natsClient != nil {
+		g.natsClient.Publish("gallery."+id+".cancel", map[string]string{"id": id})
+	}
 
 	// Update status to reflect cancellation
 	if status, ok := g.statuses[id]; ok {
@@ -139,6 +190,15 @@ func (g *GalleryService) Start(c context.Context, cl *config.ModelConfigLoader, 
 				} else if op.CancelFunc != nil {
 					g.storeCancellation(op.ID, op.CancelFunc)
 				}
+				// Create DB record for distributed tracking
+				if g.galleryStore != nil {
+					g.galleryStore.Create(&distributed.GalleryOperationRecord{
+						ID:                 op.ID,
+						GalleryElementName: op.GalleryElementName,
+						OpType:             "backend_install",
+						Status:             "pending",
+					})
+				}
 				err := g.backendHandler(&op, systemState)
 				if err != nil {
 					updateError(op.ID, err)
@@ -152,6 +212,19 @@ func (g *GalleryService) Start(c context.Context, cl *config.ModelConfigLoader, 
 					g.storeCancellation(op.ID, op.CancelFunc)
 				} else if op.CancelFunc != nil {
 					g.storeCancellation(op.ID, op.CancelFunc)
+				}
+				// Create DB record for distributed tracking
+				if g.galleryStore != nil {
+					opType := "model_install"
+					if op.Delete {
+						opType = "model_delete"
+					}
+					g.galleryStore.Create(&distributed.GalleryOperationRecord{
+						ID:                 op.ID,
+						GalleryElementName: op.GalleryElementName,
+						OpType:             opType,
+						Status:             "pending",
+					})
 				}
 				err := g.modelHandler(&op, cl, systemState)
 				if err != nil {

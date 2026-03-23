@@ -16,6 +16,7 @@ import (
 
 	"github.com/mudler/LocalAI/core/http/auth"
 	"github.com/mudler/LocalAI/core/http/endpoints/localai"
+	mcpTools "github.com/mudler/LocalAI/core/http/endpoints/mcp"
 	httpMiddleware "github.com/mudler/LocalAI/core/http/middleware"
 	"github.com/mudler/LocalAI/core/http/routes"
 
@@ -310,7 +311,18 @@ func API(application *application.Application) (*echo.Echo, error) {
 		application.ModelLoader(),
 		application.ModelConfigLoader(),
 	)
+	if application.NatsClient() != nil {
+		ftService.SetNATSClient(application.NatsClient())
+	}
+	if application.DistributedStores() != nil && application.DistributedStores().FineTune != nil {
+		ftService.SetFineTuneStore(application.DistributedStores().FineTune)
+	}
 	routes.RegisterFineTuningRoutes(e, ftService, application.ApplicationConfig(), fineTuningMw)
+
+	// Wire distributed MCP session store for cross-instance session tracking
+	if application.DistributedStores() != nil && application.DistributedStores().MCP != nil {
+		mcpTools.SetMCPSessionStore(application.DistributedStores().MCP, application.InstanceID())
+	}
 
 	// Quantization routes
 	quantizationMw := auth.RequireFeature(application.AuthDB(), auth.FeatureQuantization)
@@ -320,6 +332,18 @@ func API(application *application.Application) (*echo.Echo, error) {
 		application.ModelConfigLoader(),
 	)
 	routes.RegisterQuantizationRoutes(e, qService, application.ApplicationConfig(), quantizationMw)
+
+	// Node management routes (distributed mode)
+	routes.RegisterNodeSelfServiceRoutes(e, application.NodeRegistry(), application.ApplicationConfig().Distributed.RegistrationToken)
+	routes.RegisterNodeAdminRoutes(e, application.NodeRegistry(), adminMiddleware)
+
+	// Distributed SSE routes (job progress + agent events via NATS)
+	if application.JobDispatcher() != nil {
+		e.GET("/api/agent/jobs/:id/progress", application.JobDispatcher().SSEHandler(), mcpJobsMw)
+	}
+	if application.AgentEventBridge() != nil {
+		e.GET("/api/agents/:name/sse/distributed", application.AgentEventBridge().SSEHandler(), agentsMw)
+	}
 
 	routes.RegisterOpenAIRoutes(e, requestExtractor, application)
 	routes.RegisterAnthropicRoutes(e, requestExtractor, application)

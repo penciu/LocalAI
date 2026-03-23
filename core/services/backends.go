@@ -20,6 +20,18 @@ import (
 func (g *GalleryService) backendHandler(op *GalleryOp[gallery.GalleryBackend, any], systemState *system.SystemState) error {
 	utils.ResetDownloadTimers()
 
+	// Dedup check in distributed mode — skip if another instance is already processing this element
+	if g.galleryStore != nil && op.GalleryElementName != "" {
+		dup, err := g.galleryStore.FindDuplicate(op.GalleryElementName)
+		if err == nil && dup != nil && dup.ID != op.ID {
+			g.UpdateStatus(op.ID, &GalleryOpStatus{
+				Processed: true,
+				Message:   fmt.Sprintf("already being processed by another instance (op %s)", dup.ID),
+			})
+			return nil
+		}
+	}
+
 	// Check if already cancelled
 	if op.Context != nil {
 		select {
