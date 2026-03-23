@@ -136,6 +136,17 @@ type RunCMD struct {
 	AuthAPIKeyHMACSecret string `env:"LOCALAI_AUTH_HMAC_SECRET" help:"HMAC secret for API key hashing (auto-generated if empty)" group:"auth"`
 	DefaultAPIKeyExpiry  string `env:"LOCALAI_DEFAULT_API_KEY_EXPIRY" help:"Default expiry for API keys (e.g. 90d, 1y; empty = no expiry)" group:"auth"`
 
+	// Distributed / Horizontal Scaling
+	Distributed        bool   `env:"LOCALAI_DISTRIBUTED" default:"false" help:"Enable distributed mode (requires PostgreSQL + NATS)" group:"distributed"`
+	InstanceID         string `env:"LOCALAI_INSTANCE_ID" help:"Unique instance ID for distributed mode (auto-generated UUID if empty)" group:"distributed"`
+	NatsURL            string `env:"LOCALAI_NATS_URL" help:"NATS server URL (e.g., nats://localhost:4222)" group:"distributed"`
+	StorageURL         string `env:"LOCALAI_STORAGE_URL" help:"S3-compatible storage endpoint URL (e.g., http://minio:9000)" group:"distributed"`
+	StorageBucket      string `env:"LOCALAI_STORAGE_BUCKET" default:"localai" help:"S3 bucket name for object storage" group:"distributed"`
+	StorageRegion      string `env:"LOCALAI_STORAGE_REGION" default:"us-east-1" help:"S3 region" group:"distributed"`
+	StorageAccessKey   string `env:"LOCALAI_STORAGE_ACCESS_KEY" help:"S3 access key ID" group:"distributed"`
+	StorageSecretKey   string `env:"LOCALAI_STORAGE_SECRET_KEY" help:"S3 secret access key" group:"distributed"`
+	RegistrationToken  string `env:"LOCALAI_REGISTRATION_TOKEN" help:"Token that backend nodes must provide to register (empty = no auth required)" group:"distributed"`
+
 	Version bool
 }
 
@@ -210,16 +221,41 @@ func (r *RunCMD) Run(ctx *cliContext.Context) error {
 		}),
 	}
 
+	// Distributed mode
+	if r.Distributed {
+		opts = append(opts, config.EnableDistributed)
+	}
+	if r.InstanceID != "" {
+		opts = append(opts, config.WithDistributedInstanceID(r.InstanceID))
+	}
+	if r.NatsURL != "" {
+		opts = append(opts, config.WithNatsURL(r.NatsURL))
+	}
+	if r.StorageURL != "" {
+		opts = append(opts, config.WithStorageURL(r.StorageURL))
+	}
+	if r.StorageBucket != "" {
+		opts = append(opts, config.WithStorageBucket(r.StorageBucket))
+	}
+	if r.StorageRegion != "" {
+		opts = append(opts, config.WithStorageRegion(r.StorageRegion))
+	}
+	if r.StorageAccessKey != "" {
+		opts = append(opts, config.WithStorageAccessKey(r.StorageAccessKey))
+	}
+	if r.StorageSecretKey != "" {
+		opts = append(opts, config.WithStorageSecretKey(r.StorageSecretKey))
+	}
+	if r.RegistrationToken != "" {
+		opts = append(opts, config.WithRegistrationToken(r.RegistrationToken))
+	}
+
 	if r.DisableMetricsEndpoint {
 		opts = append(opts, config.DisableMetricsEndpoint)
 	}
 
 	if r.DisableRuntimeSettings {
 		opts = append(opts, config.DisableRuntimeSettings)
-	}
-
-	if r.EnableTracing {
-		opts = append(opts, config.EnableTracing)
 	}
 
 	if r.EnableTracing {
@@ -478,6 +514,10 @@ func (r *RunCMD) Run(ctx *cliContext.Context) error {
 	signals.RegisterGracefulTerminationHandler(func() {
 		if err := app.ModelLoader().StopAllGRPC(); err != nil {
 			xlog.Error("error while stopping all grpc backends", "error", err)
+		}
+		// Clean up distributed services
+		if app.NatsClient() != nil {
+			app.NatsClient().Close()
 		}
 	})
 

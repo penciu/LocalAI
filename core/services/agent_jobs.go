@@ -58,12 +58,28 @@ type AgentJobService struct {
 	// Job retention
 	retentionDays int // From runtime settings, default: 30
 
+	// Distributed mode (nil when not in distributed mode)
+	dispatcher DistributedDispatcher
+
 	// Service lifecycle
 	ctx    context.Context
 	cancel context.CancelFunc
 
 	// Mutex for file operations
 	fileMutex sync.Mutex
+}
+
+// DistributedDispatcher is the interface for distributed job dispatching via NATS.
+// Satisfied by *jobs.Dispatcher.
+type DistributedDispatcher interface {
+	Enqueue(jobID, taskID, userID string) error
+	Cancel(jobID string) error
+}
+
+// SetDistributedBackends sets the dispatcher for distributed mode.
+// When set, ExecuteJob/CancelJob delegate to NATS and Start() skips local workers.
+func (s *AgentJobService) SetDistributedBackends(dispatcher DistributedDispatcher) {
+	s.dispatcher = dispatcher
 }
 
 // JobExecution represents a job to be executed
@@ -463,6 +479,18 @@ func (s *AgentJobService) ExecuteJob(taskID string, params map[string]string, tr
 	// Store job
 	s.jobs.Set(jobID, job)
 
+	// Distributed mode: delegate to NATS dispatcher
+	if s.dispatcher != nil {
+		// Save to file (async, don't block)
+		go func() {
+			if err := s.SaveJobsToFile(); err != nil {
+				xlog.Error("Failed to save jobs to file", "error", err)
+			}
+		}()
+		xlog.Info("Enqueuing job via distributed dispatcher", "job_id", jobID, "task_id", taskID)
+		return jobID, s.dispatcher.Enqueue(jobID, taskID, "")
+	}
+
 	// Save to file (async, don't block)
 	go func() {
 		if err := s.SaveJobsToFile(); err != nil {
@@ -543,6 +571,11 @@ func (s *AgentJobService) CancelJob(id string) error {
 
 	if job.Status != schema.JobStatusPending && job.Status != schema.JobStatusRunning {
 		return fmt.Errorf("job cannot be cancelled: status is %s", job.Status)
+	}
+
+	// Distributed mode: delegate cancel via NATS
+	if s.dispatcher != nil {
+		return s.dispatcher.Cancel(id)
 	}
 
 	// Cancel context
@@ -686,8 +719,9 @@ func (s *AgentJobService) convertToMultimediaContent(items []string, mediaType s
 	return result, nil
 }
 
-// executeJobInternal executes a job using cogito
-func (s *AgentJobService) executeJobInternal(job schema.Job, task schema.Task, ctx context.Context) error {
+// ExecuteJobInternal executes a job using cogito.
+// Exported so the distributed Dispatcher can bridge NATS-dequeued jobs back into this service.
+func (s *AgentJobService) ExecuteJobInternal(job schema.Job, task schema.Task, ctx context.Context) error {
 	// Update job status to running
 	now := time.Now()
 	job.Status = schema.JobStatusRunning
@@ -1054,7 +1088,7 @@ func (s *AgentJobService) worker(ctx context.Context) {
 			}
 
 			// Execute job
-			err := s.executeJobInternal(exec.Job, exec.Task, exec.Ctx)
+			err := s.ExecuteJobInternal(exec.Job, exec.Task, exec.Ctx)
 			if err != nil {
 				xlog.Error("Job execution failed", "error", err, "job_id", exec.Job.ID)
 			}
@@ -1364,6 +1398,13 @@ func (s *AgentJobService) Start(ctx context.Context) error {
 	}
 	if err := s.LoadJobsFromFile(); err != nil {
 		xlog.Warn("Failed to load jobs from file", "error", err)
+	}
+
+	// In distributed mode, the Dispatcher handles worker pool + cron leader election.
+	// Skip local worker pool and cron scheduler.
+	if s.dispatcher != nil {
+		xlog.Info("AgentJobService started (distributed mode — local workers/cron disabled)", "retention_days", s.retentionDays)
+		return nil
 	}
 
 	// Start cron scheduler

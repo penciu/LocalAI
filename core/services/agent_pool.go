@@ -15,6 +15,7 @@ import (
 
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/http/auth"
+	"github.com/mudler/LocalAI/core/services/distributed"
 
 	"github.com/mudler/LocalAGI/core/agent"
 	"github.com/mudler/LocalAGI/core/sse"
@@ -32,6 +33,7 @@ import (
 
 // AgentPoolService wraps LocalAGI's AgentPool, Skills service, and collections backend
 // to provide agentic capabilities integrated directly into LocalAI.
+//
 type AgentPoolService struct {
 	appConfig          *config.ApplicationConfig
 	pool               *state.AgentPool
@@ -46,6 +48,7 @@ type AgentPoolService struct {
 	userServices       *UserServicesManager
 	userStorage        *UserScopedStorage
 	authDB             *gorm.DB
+	skillStore         *distributed.SkillStore // PostgreSQL skill metadata (distributed mode)
 }
 
 func NewAgentPoolService(appConfig *config.ApplicationConfig) (*AgentPoolService, error) {
@@ -585,6 +588,7 @@ func (s *AgentPoolService) CreateSkill(name, description, content, license, comp
 	if err := mgr.RebuildIndex(); err != nil {
 		return nil, fmt.Errorf("failed to rebuild index: %w", err)
 	}
+	s.persistSkillMetadata("", name, "inline", "")
 	return mgr.ReadSkill(name)
 }
 
@@ -659,6 +663,7 @@ func (s *AgentPoolService) DeleteSkill(name string) error {
 	if err := os.RemoveAll(skillDir); err != nil {
 		return err
 	}
+	s.removeSkillMetadata("", name)
 	return mgr.RebuildIndex()
 }
 
@@ -700,6 +705,7 @@ func (s *AgentPoolService) ImportSkill(archiveData []byte) (*skilldomain.Skill, 
 	if err := mgr.RebuildIndex(); err != nil {
 		return nil, fmt.Errorf("failed to rebuild index: %w", err)
 	}
+	s.persistSkillMetadata("", skillName, "inline", "")
 	return mgr.ReadSkill(skillName)
 }
 
@@ -892,6 +898,9 @@ func (s *AgentPoolService) AddGitRepo(repoURL string) (*GitRepoInfo, error) {
 		}
 		syncer.Stop()
 		s.skillsService.RefreshManagerFromConfig()
+
+		// Persist git-sourced skills to PostgreSQL
+		s.persistSkillMetadata("", newRepo.Name, "git", repoURL)
 	}()
 
 	return &GitRepoInfo{ID: newRepo.ID, URL: newRepo.URL, Name: newRepo.Name, Enabled: newRepo.Enabled}, nil
@@ -1106,6 +1115,38 @@ func (s *AgentPoolService) UserServicesManager() *UserServicesManager {
 // SetAuthDB sets the auth database for API key generation.
 func (s *AgentPoolService) SetAuthDB(db *gorm.DB) {
 	s.authDB = db
+}
+
+// SetSkillStore sets the distributed skill store for persisting skill metadata to PostgreSQL.
+func (s *AgentPoolService) SetSkillStore(store *distributed.SkillStore) {
+	s.skillStore = store
+}
+
+// persistSkillMetadata saves skill metadata to PostgreSQL (best-effort, logs on error).
+func (s *AgentPoolService) persistSkillMetadata(userID, name, sourceType, sourceURL string) {
+	if s.skillStore == nil {
+		return
+	}
+	rec := &distributed.SkillMetadataRecord{
+		UserID:     userID,
+		Name:       name,
+		SourceType: sourceType,
+		SourceURL:  sourceURL,
+		Enabled:    true,
+	}
+	if err := s.skillStore.Save(rec); err != nil {
+		xlog.Error("Failed to persist skill metadata", "skill", name, "error", err)
+	}
+}
+
+// removeSkillMetadata removes skill metadata from PostgreSQL (best-effort, logs on error).
+func (s *AgentPoolService) removeSkillMetadata(userID, name string) {
+	if s.skillStore == nil {
+		return
+	}
+	if err := s.skillStore.Delete(userID, name); err != nil {
+		xlog.Error("Failed to remove skill metadata", "skill", name, "error", err)
+	}
 }
 
 // --- Admin Aggregation ---
